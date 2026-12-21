@@ -115,7 +115,7 @@ void IRCoolixAC::send(const uint16_t repeat) {
   // it to be 0 normally for this command, and allows additional repeats if
   // requested rather always 0 for that command.
   const uint16_t repeat_override =
-    repeat - (getSwingVStep() && repeat > 0) ? 1 : 0;
+    repeat - ((getSwingVStep() && repeat > 0) ? 1 : 0);
 
   if (tempHighF || tempLowF) {
     uint64_t coolix24_raw = getRaw();
@@ -155,6 +155,7 @@ uint32_t IRCoolixAC::getRaw(void) const { return _.raw; }
 /// Set the internal state from a valid code for this protocol.
 /// @param[in] new_code A valid code for this protocol.
 void IRCoolixAC::setRaw(const uint32_t new_code) {
+  clearTempFRange();  // 24-bit codes are always in Celsius.
   powerFlag = true;  // Everything that is not the special power off mesg is On.
   if (!handleSpecialState(new_code)) {
     // it isn`t special so might affect Temp|mode|Fan
@@ -466,6 +467,9 @@ void IRCoolixAC::setMode(const uint8_t mode) {
   if (mode == kCoolixFan) {
     actualmode = kCoolixDry;
     setTempRaw(kCoolixFanTempCode);
+    // Fan mode has no temperature. Drop any Fahrenheit range, as the special
+    // temp code is a valid temperature (67F/83F) when a range is set.
+    clearTempFRange();
   }
   _.Mode = actualmode;
 }
@@ -474,7 +478,9 @@ void IRCoolixAC::setMode(const uint8_t mode) {
 /// @return The current operating mode setting.
 uint8_t IRCoolixAC::getMode(void) const {
   const uint8_t mode = _.Mode;
-  if (mode == kCoolixDry)
+  // The special Fan mode temp code is a real temperature (67F/83F) when a
+  // Fahrenheit range is in use.
+  if (mode == kCoolixDry && !tempLowF && !tempHighF)
     if (getTempRaw() == kCoolixFanTempCode) return kCoolixFan;
   return mode;
 }
@@ -611,20 +617,22 @@ stdAc::state_t IRCoolixAC::toCommon(const stdAc::state_t *prev) const {
   // Handle the special single command (Swing/Turbo/Light/Clean/Sleep) toggle
   // messages. These have no other state info so use the rest of the previous
   // state if we have it for them.
-  if (getSwing()) {
+  // Note: Check the current message, not the `get*()` flags, as the flags
+  //       persist after the toggle message has been sent/received.
+  if (_.raw == kCoolixSwing) {
     result.swingv = result.swingv != stdAc::swingv_t::kOff ?
         stdAc::swingv_t::kOff : stdAc::swingv_t::kAuto;  // Invert swing.
     return result;
-  } else if (getTurbo()) {
+  } else if (_.raw == kCoolixTurbo) {
     result.turbo = !result.turbo;
     return result;
-  } else if (getLed()) {
+  } else if (_.raw == kCoolixLed) {
     result.light = !result.light;
     return result;
-  } else if (getClean()) {
+  } else if (_.raw == kCoolixClean) {
     result.clean = !result.clean;
     return result;
-  } else if (getSleep()) {
+  } else if (_.raw == kCoolixSleep) {
     result.sleep = result.sleep >= 0 ? -1 : 0;  // Invert sleep.
     return result;
   }
@@ -650,12 +658,12 @@ String IRCoolixAC::toString(void) const {
   if (isSpecialState()) {
     // Special modes.
     result += kCommaSpaceStr;
-    if (getSwing()) result += kSwingStr;
+    if (_.raw == kCoolixSwing) result += kSwingStr;
     else if (getSwingVStep()) result += kSwingVStr;
-    else if (getSleep()) result += kSleepStr;
-    else if (getTurbo()) result += kTurboStr;
-    else if (getLed()) result += kLightStr;
-    else if (getClean()) result += kCleanStr;
+    else if (_.raw == kCoolixSleep) result += kSleepStr;
+    else if (_.raw == kCoolixTurbo) result += kTurboStr;
+    else if (_.raw == kCoolixLed) result += kLightStr;
+    else if (_.raw == kCoolixClean) result += kCleanStr;
 
     result += kColonSpaceStr;
     if (getSwingVStep())
