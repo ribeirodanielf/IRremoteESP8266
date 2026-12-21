@@ -1177,3 +1177,97 @@ TEST(TestCoolixACClass, SendFahrenheit) {
   EXPECT_EQ(0x0, ac._irsend.capture.address);
   EXPECT_EQ(0x0, ac._irsend.capture.command);
 }
+
+// Toggle messages must not affect the reporting of later normal messages.
+TEST(TestCoolixACClass, ToggleDoesNotHideNormalState) {
+  void (IRCoolixAC::*toggles[])(void) = {
+      &IRCoolixAC::setSwing, &IRCoolixAC::setTurbo, &IRCoolixAC::setLed,
+      &IRCoolixAC::setClean, &IRCoolixAC::setSleep};
+  for (auto toggle : toggles) {
+    IRCoolixAC ac(kGpioUnused);
+    ac.begin();
+    ac.on();
+    ac.setMode(kCoolixCool);
+    ac.setTemp(20);
+    (ac.*toggle)();
+    ac.send();
+    EXPECT_EQ(stdAc::opmode_t::kCool, ac.toCommon().mode);
+    EXPECT_EQ(20, ac.toCommon().degrees);
+  }
+  // Same again, but for received messages.
+  IRCoolixAC ac(kGpioUnused);
+  ac.setRaw(kCoolixTurbo);
+  EXPECT_TRUE(ac.toCommon().turbo);
+  ac.setRaw(0xB2BF40);  // Cool, 24C
+  EXPECT_EQ(stdAc::opmode_t::kCool, ac.toCommon().mode);
+  EXPECT_EQ(24, ac.toCommon().degrees);
+}
+
+// A second toggle is still a toggle message, even though the flag is now off.
+TEST(TestCoolixACClass, RepeatedToggles) {
+  const uint32_t codes[] = {kCoolixSwing, kCoolixTurbo, kCoolixLed,
+                            kCoolixClean, kCoolixSleep};
+  for (const uint32_t code : codes) {
+    IRCoolixAC ac(kGpioUnused);
+    ac.setRaw(code);
+    const String first = ac.toString();
+    stdAc::state_t prev = ac.toCommon();
+    prev.mode = stdAc::opmode_t::kCool;
+    prev.degrees = 20;
+    ac.setRaw(code);
+    EXPECT_EQ(first, ac.toString());
+    const stdAc::state_t result = ac.toCommon(&prev);
+    EXPECT_EQ(stdAc::opmode_t::kCool, result.mode);
+    EXPECT_EQ(20, result.degrees);
+    // Everything should be toggled back off again.
+    EXPECT_EQ(stdAc::swingv_t::kOff, result.swingv);
+    EXPECT_FALSE(result.turbo);
+    EXPECT_FALSE(result.light);
+    EXPECT_FALSE(result.clean);
+    EXPECT_EQ(-1, result.sleep);
+  }
+}
+
+// Check the requested number of repeats is what is actually sent.
+TEST(TestCoolixACClass, SendRepeats) {
+  IRCoolixAC ac(kGpioUnused);
+  IRsendTest expected(kGpioUnused);
+  ac.begin();
+  expected.begin();
+  for (uint16_t repeat = 0; repeat <= 4; repeat++) {
+    ac.stateReset();
+    ac.on();
+    ac._irsend.reset();
+    expected.reset();
+    ac.send(repeat);
+    expected.sendCOOLIX(kCoolixDefaultState, kCoolixBits, repeat);
+    EXPECT_EQ(expected.outputStr(), ac._irsend.outputStr());
+    // Vane step is sent with one less repeat.
+    ac.setSwingVStep();
+    ac._irsend.reset();
+    expected.reset();
+    ac.send(repeat);
+    expected.sendCOOLIX(kCoolixSwingV, kCoolixBits, repeat ? repeat - 1 : 0);
+    EXPECT_EQ(expected.outputStr(), ac._irsend.outputStr());
+  }
+}
+
+// 67F & 83F share a temp code with the special Fan mode code.
+TEST(TestCoolixACClass, DryFahrenheitIsNotFanMode) {
+  IRCoolixAC ac(kGpioUnused);
+  ac.on();
+  for (const uint8_t temp : {67, 83}) {
+    ac.setMode(kCoolixDry);
+    ac.setTemp(temp);
+    EXPECT_EQ(kCoolixDry, ac.getMode());
+    EXPECT_EQ(temp, ac.getTemp());
+    // Fan mode still works after using Fahrenheit.
+    ac.setMode(kCoolixFan);
+    EXPECT_EQ(kCoolixFan, ac.getMode());
+    // As does receiving a (Celsius only) 24-bit Fan mode message.
+    ac.setMode(kCoolixDry);
+    ac.setTemp(temp);
+    ac.setRaw(0xB29FE4);  // Fan mode, Min speed.
+    EXPECT_EQ(kCoolixFan, ac.getMode());
+  }
+}
